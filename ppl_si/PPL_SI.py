@@ -4,6 +4,7 @@ from threadpoolctl import threadpool_limits
 from joblib import Parallel, delayed
 from scipy.linalg import block_diag
 
+from skglm import WeightedLasso
 from .algorithms import PretrainedLasso, DTransFusion, source_estimator, Finetune_Lasso
 from .utils import (
     add_intercept_column, construct_active_set, construct_Q, construct_P,
@@ -13,6 +14,7 @@ from .utils import (
 )
 from .sub_prob import (
     compute_Zu, compute_Zv, compute_Zt, calculate_xi_zeta_star, calculate_phi_iota_xi_zeta,
+    propagation_stage1, propagation_stage2,
     compute_Zu_dtf, compute_Zv_dtf, calculate_phi_iota_xi_zeta_dtf, calculate_c_d
 )
 from .cv_utils import (
@@ -24,43 +26,101 @@ from .cv_utils import (
 def identify_intervals_in_segment(X, XK, a, b, Mobs, n, nK, Q, w_tilde, lambda_K, rho, weight_inactive, z_start, z_end):
     with threadpool_limits(limits=1, user_api='blas'):
         intervals = []
+        p = X.shape[1]
         z = z_start
-        while z < z_end:
-            Yz = (a + b * z).ravel()
-            YKz = Q @ Yz
 
-            beta_sh, beta_indiv, betaK = PretrainedLasso(X, Yz, XK, YKz, w_tilde, lambda_K, rho, n, nK)
-            beta_sh_info = construct_active_set(beta_sh, X)
-            beta_indiv_info = construct_active_set(beta_indiv, XK)
-            betaK_info = construct_active_set(betaK, XK)
+        while z < z_end:
+            # === Outer loop: Pooled Lasso ===
+            Yz = (a + b * z).ravel()
+            model_sh = WeightedLasso(alpha=1/n, fit_intercept=False, tol=1e-13, weights=w_tilde.ravel())
+            model_sh.fit(X, Yz)
+            beta_sh_info = construct_active_set(model_sh.coef_, X)
 
             Ou = beta_sh_info["active_set"]
-            a_tilde = np.full((X.shape[1], 1), weight_inactive)
-
+            a_tilde = np.full((p, 1), weight_inactive)
             if len(Ou) > 0:
                 a_tilde[Ou, 0] = lambda_K
             a_tilde[0, 0] = 0.0
 
-            phi_u, iota_u, xi_uv, zeta_uv = calculate_phi_iota_xi_zeta(beta_sh_info, beta_indiv_info, XK, a, b, Q, rho, w_tilde, a_tilde, n, nK)
-
             lu, ru = compute_Zu(beta_sh_info, a, b, w_tilde, n)
-            lv, rv = compute_Zv(beta_indiv_info, phi_u, iota_u, nK, a_tilde)
-            lt, rt = compute_Zt(betaK_info, xi_uv, zeta_uv)
-        
-            right = min(ru, rv, rt)
-            left = max(lu, lv, lt)
-            if right < left or right < z: 
-                print('Error')
-                # return ([], [])
+            if ru < z:
+                print('Error: Z_u infeasible')
                 return []
-            Mt = betaK_info["active_set"]
-            if np.array_equal(Mobs, Mt):
-                intervals.append((left, right))
+            phi_u, iota_u, xi_sh, zeta_sh = propagation_stage1(beta_sh_info, XK, a, b, Q, rho, w_tilde)
 
-            z = right + 1e-5
+            while z < ru and z < z_end:
+                # === Middle loop: Fine-tune Lasso ===
+                Yz_indiv = (iota_u + phi_u * z).ravel()
+                model_indiv = WeightedLasso(alpha=1/nK, fit_intercept=False, tol=1e-13, weights=a_tilde.ravel())
+                model_indiv.fit(XK, Yz_indiv)
+                beta_indiv_info = construct_active_set(model_indiv.coef_, XK)
+
+                lv, rv = compute_Zv(beta_indiv_info, phi_u, iota_u, nK, a_tilde)
+                if min(ru, rv) < z:
+                    print('Error: Z_v infeasible')
+                    return []
+                xi_uv, zeta_uv = propagation_stage2(beta_indiv_info, XK, phi_u, iota_u, a_tilde, xi_sh, zeta_sh)
+
+                while z < min(ru, rv) and z < z_end:
+                    # === Inner loop: Z_t (analytical, no Lasso) ===
+                    betaK_z = (xi_uv * z + zeta_uv).ravel()
+                    betaK_info = construct_active_set(betaK_z, XK)
+                    lt, rt = compute_Zt(betaK_info, xi_uv, zeta_uv)
+
+                    right = min(ru, rv, rt)
+                    left = max(lu, lv, lt)
+                    if right < left or right < z:
+                        print('Error')
+                        return []
+
+                    Mt = betaK_info["active_set"]
+                    if np.array_equal(Mobs, Mt):
+                        intervals.append((left, right))
+
+                    z = right + 1e-5
 
     return intervals
 
+
+# # Old flat loop (before nested loop optimization)
+# def identify_intervals_in_segment(X, XK, a, b, Mobs, n, nK, Q, w_tilde, lambda_K, rho, weight_inactive, z_start, z_end):
+#     with threadpool_limits(limits=1, user_api='blas'):
+#         intervals = []
+#         z = z_start
+#         while z < z_end:
+#             Yz = (a + b * z).ravel()
+#             YKz = Q @ Yz
+#
+#             beta_sh, beta_indiv, betaK = PretrainedLasso(X, Yz, XK, YKz, w_tilde, lambda_K, rho, n, nK)
+#             beta_sh_info = construct_active_set(beta_sh, X)
+#             beta_indiv_info = construct_active_set(beta_indiv, XK)
+#             betaK_info = construct_active_set(betaK, XK)
+#
+#             Ou = beta_sh_info["active_set"]
+#             a_tilde = np.full((X.shape[1], 1), weight_inactive)
+#
+#             if len(Ou) > 0:
+#                 a_tilde[Ou, 0] = lambda_K
+#             a_tilde[0, 0] = 0.0
+#
+#             phi_u, iota_u, xi_uv, zeta_uv = calculate_phi_iota_xi_zeta(beta_sh_info, beta_indiv_info, XK, a, b, Q, rho, w_tilde, a_tilde, n, nK)
+#
+#             lu, ru = compute_Zu(beta_sh_info, a, b, w_tilde, n)
+#             lv, rv = compute_Zv(beta_indiv_info, phi_u, iota_u, nK, a_tilde)
+#             lt, rt = compute_Zt(betaK_info, xi_uv, zeta_uv)
+#
+#             right = min(ru, rv, rt)
+#             left = max(lu, lv, lt)
+#             if right < left or right < z:
+#                 print('Error')
+#                 return []
+#             Mt = betaK_info["active_set"]
+#             if np.array_equal(Mobs, Mt):
+#                 intervals.append((left, right))
+#
+#             z = right + 1e-5
+#
+#     return intervals
 
 
 def divide_and_conquer(X, XK, a, b, Mobs, n, nK, w_tilde, lambda_K, rho, z_min, z_max, num_segments=1):
@@ -513,6 +573,7 @@ def PPL_SI_CV_randj(X_list, Y_list, Lambda, Lambda_tilde, Sigma_list, n_folds=5,
     intervals_Z1 = divide_and_conquer(X, XK, a, b, Mobs, n, nK, w_tilde, lambda_K_obs, rho_obs, z_min, z_max, num_segments)
 
     intervals_Z2 = compute_Z2(X, a.ravel(), b.ravel(), Lambda, lambda_sh_obs, fold_splits_all, z_min, z_max, num_segments)
+
     intervals_Z3 = compute_Z3(X, XK, a.ravel(), b.ravel(), lambda_sh_obs, Lambda_tilde, Phi_obs, fold_splits_K, z_min, z_max, num_segments)
 
     intervals_CV = intersect_interval_lists(

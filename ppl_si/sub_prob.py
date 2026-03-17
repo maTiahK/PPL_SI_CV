@@ -129,6 +129,50 @@ def compute_Zt(betaK_info, xi_uv, zeta_uv):
     return compute_interval_from_inequalities(omega, chi)
 
 
+def propagation_stage1(beta_sh_info, XK, a, b, Q, rho, w_tilde):
+    p = XK.shape[1]
+    phi_u = Q @ b
+    iota_u = Q @ a
+    xi_sh = np.zeros((p, 1))
+    zeta_sh = np.zeros((p, 1))
+
+    O, X_O, SO = beta_sh_info["active_set"], beta_sh_info["X_active"], beta_sh_info["sign_active"]
+
+    if len(O) > 0:
+        w_tilde_O = w_tilde[O]
+        Eu = np.eye(p)[:, O]
+        inv_X_O = pinv(X_O.T @ X_O)
+        Eu_inv = (1 - rho) * (Eu @ inv_X_O)
+        XK_Eu_inv = XK @ Eu_inv
+
+        phi_u -= XK_Eu_inv @ X_O.T @ b
+        iota_u -= XK_Eu_inv @ (X_O.T @ a - w_tilde_O * SO)
+
+        xi_sh = Eu_inv @ X_O.T @ b
+        zeta_sh = Eu_inv @ (X_O.T @ a - w_tilde_O * SO)
+
+    return phi_u, iota_u, xi_sh, zeta_sh
+
+
+def propagation_stage2(beta_indiv_info, XK, phi_u, iota_u, a_tilde, xi_sh, zeta_sh):
+    p = XK.shape[1]
+    xi_uv = xi_sh.copy()
+    zeta_uv = zeta_sh.copy()
+
+    L, XK_L, SL = beta_indiv_info["active_set"], beta_indiv_info["X_active"], beta_indiv_info["sign_active"]
+
+    if len(L) > 0:
+        a_tilde_L = a_tilde[L]
+        Fv = np.eye(p)[:, L]
+        inv_XK_L = pinv(XK_L.T @ XK_L)
+        Fv_inv = Fv @ inv_XK_L
+
+        xi_uv += Fv_inv @ XK_L.T @ phi_u
+        zeta_uv += Fv_inv @ (XK_L.T @ iota_u - a_tilde_L * SL)
+
+    return xi_uv, zeta_uv
+
+
 def calculate_phi_iota_xi_zeta(beta_sh_info, beta_indiv_info, XK, a, b, Q, rho, w_tilde, a_tilde, n, nK):
     p = XK.shape[1]
     phi_u = Q @ b
